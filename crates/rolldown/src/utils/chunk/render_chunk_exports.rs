@@ -3,9 +3,9 @@ use std::fmt::Write as _;
 
 use oxc_str::CompactStr;
 use rolldown_common::{
-  Chunk, ChunkKind, ExportsKind, GetLocalDb, ImportRecordMeta, IndexModules, ModuleIdx,
-  NormalizedBundlerOptions, OutputExports, OutputFormat, Platform, SymbolRef, SymbolRefDb,
-  SymbolRefFlags, WrapKind,
+  Chunk, ChunkKind, ExportsKind, ExternalModule, GetLocalDb, ImportRecordMeta, IndexModules,
+  ModuleIdx, NormalizedBundlerOptions, OutputExports, OutputFormat, Platform, SymbolRef,
+  SymbolRefDb, SymbolRefFlags, WrapKind,
 };
 use rolldown_utils::{
   concat_string,
@@ -191,6 +191,40 @@ fn render_entry_reexported_wrapper_init_calls(
   (!rendered.is_empty()).then_some(rendered)
 }
 
+fn single_external_star_source<'a>(
+  link_output: &'a LinkStageOutput,
+  namespace_ref: SymbolRef,
+  name: &str,
+) -> Option<&'a ExternalModule> {
+  let mut module = link_output.module_table[namespace_ref.owner].as_normal()?;
+  if name == "default" || module.namespace_object_ref != namespace_ref {
+    return None;
+  }
+
+  let mut visited = FxHashSet::default();
+  loop {
+    if module.exports_kind != ExportsKind::Esm
+      || !visited.insert(module.idx)
+      || link_output.metas[module.idx].resolved_exports.contains_key(name)
+    {
+      return None;
+    }
+    // An unresolved star can still supply the name when lazy barrel loading is enabled.
+    let mut sources = module
+      .import_records
+      .iter()
+      .filter(|record| record.meta.contains(ImportRecordMeta::IsExportStar));
+    let source = &link_output.module_table[sources.next()?.resolved_module?];
+    if sources.next().is_some() {
+      return None;
+    }
+    if let Some(external) = source.as_external() {
+      return Some(external);
+    }
+    module = source.as_normal()?;
+  }
+}
+
 #[expect(clippy::too_many_lines)] // Dispatches over every output format and export mode inline.
 pub fn render_chunk_exports(
   ctx: &GenerateContext<'_>,
@@ -224,7 +258,7 @@ pub fn render_chunk_exports(
       let mut s = String::new();
       let rendered_items = export_items
         .into_iter()
-        .map(|(exported_name, export_ref)| {
+        .filter_map(|(exported_name, export_ref)| {
           let canonical_ref = link_output.symbol_db.canonical_ref_for(export_ref);
           let symbol = link_output.symbol_db.get(canonical_ref);
           // An ESM export needs a binding of this file; a symbol an inline common chunk record
@@ -253,10 +287,32 @@ pub fn render_chunk_exports(
           if let Some(ns_alias) = &symbol.namespace_alias
             && !declared_by_finalizer()
           {
+            let property_name = &ns_alias.property_name;
+            if let Some(external) =
+              single_external_star_source(link_output, ns_alias.namespace_ref, property_name)
+            {
+              let imported = to_module_import_export_name_with_ascii(property_name, ascii_only);
+              let path = to_ecma_string_literal(
+                &external.get_import_path(chunk, ctx.resolved_paths),
+                ascii_only,
+              );
+              s.push_str("export { ");
+              s.push_str(&imported);
+              if property_name != &exported_name {
+                s.push_str(" as ");
+                s.push_str(&to_module_import_export_name_with_ascii(&exported_name, ascii_only));
+              }
+              write!(s, " }} from {path}").expect("writing to a string cannot fail");
+              if let Some(attributes) = external.attributes.to_with_clause(ascii_only) {
+                s.push(' ');
+                s.push_str(&attributes);
+              }
+              s.push_str(";\n");
+              return None;
+            }
             let canonical_ns_name = link_output
               .symbol_db
               .canonical_name_for_or_original(ns_alias.namespace_ref, &chunk.canonical_names);
-            let property_name = &ns_alias.property_name;
             s.push_str("var ");
             s.push_str(&rendered_canonical_name);
             s.push_str(" = ");
@@ -268,7 +324,7 @@ pub fn render_chunk_exports(
             s.push_str(";\n");
           }
 
-          if canonical_name == exported_name {
+          Some(if canonical_name == exported_name {
             rendered_canonical_name
           } else {
             Cow::Owned(concat_string!(
@@ -276,9 +332,12 @@ pub fn render_chunk_exports(
               " as ",
               to_module_import_export_name_with_ascii(&exported_name, ascii_only)
             ))
-          }
+          })
         })
         .collect::<Vec<_>>();
+      if rendered_items.is_empty() && !s.is_empty() {
+        return Some(s);
+      }
       s.push_str("export { ");
       for (i, item) in rendered_items.iter().enumerate() {
         if i > 0 {

@@ -1,0 +1,6 @@
+{
+  "config": {
+    "external": ["fixture-live-binding"]
+  },
+  "snapshot": false
+}
